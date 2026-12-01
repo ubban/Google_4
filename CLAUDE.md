@@ -6,7 +6,7 @@ Guidance for Claude Code when working in this repository.
 
 A single-page browser game, **Sky Fighter** (a Raiden-style vertical shoot-'em-up). There is no build system, package manager, test suite, or server-side code.
 
-- `index.html` — the entire game: inline `<style>` (~lines 10–362), markup and canvas (`#gameCanvas`), and one inline `<script>` IIFE (~lines 422–1667) containing all game logic, rendering, audio, and input.
+- `index.html` — the entire game: inline `<style>` (~lines 10–359), markup and canvas (`#gameCanvas`), and one inline `<script>` IIFE (~lines 422–1667) containing all game logic, rendering, audio, and input.
 - `README.md` — minimal placeholder.
 
 ## Running it
