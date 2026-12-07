@@ -9,9 +9,9 @@ Raiden-style vertical shoot-'em-up that runs in a single `<canvas>` in the brows
 
 Files:
 
-- `index.html`: the entire game. CSS is in one `<style>` block (~lines 10–362), markup in
-  the body (~lines 363–421), and all JavaScript in one IIFE inside a `<script>` block
-  (~lines 422–1668).
+- `index.html`: the entire game. CSS is in one `<style>` block (~lines 10–359), markup in
+  the body (~lines 361–421), and all JavaScript in one IIFE inside a `<script>` block
+  (~lines 422–1667).
 - `README.md`: a one-line title. It is the only other tracked file.
 
 There is no build step, no package manager, no bundler, no test suite, and no server
