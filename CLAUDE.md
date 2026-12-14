@@ -32,8 +32,9 @@ The script is one IIFE with these main parts, roughly in file order:
 
 ### Controls (for reference when changing input code)
 
-- Move: arrow keys / WASD or pointer drag; touch uses the on-screen joystick.
-- Fire: hold Space or the fire button (weapons are Vulcan and Laser, each with 3 power levels).
+- Move: arrow keys / WASD; mouse or touch drag moves the ship toward the pointer; touch also has an on-screen joystick.
+- Fire: hold Space, hold the mouse button, or hold the on-screen fire button.
+- Weapons: Vulcan and Laser, each with 3 power levels. Weapon power-ups raise the level; once at level 3, the next weapon power-up switches to the other weapon and resets the level to 1.
 - Bomb: `X` or Shift (limited per difficulty). Bombs clear the screen and damage bosses.
 - Pause: `P` or `Escape`.
 
