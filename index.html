@@ -356,6 +356,11 @@
   body.reduced-motion #flash.bomb {
     animation: none !important;
   }
+  body.reduced-motion #comboPop.show,
+  body.reduced-motion #stageBanner.show {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
 </style>
 </head>
 <body>
@@ -480,6 +485,8 @@
     const avg = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
     if (avg > 1 / 40 && quality < 2) quality++;
     else if (avg < 1 / 56 && quality > 0) quality--;
+    else return;
+    frameTimes.length = 0; // measure a fresh window before the next change
   }
 
   const DIFFICULTIES = {
@@ -514,13 +521,18 @@
     { name: 'TITAN',      hullTop: '#ffca28', hullBottom: '#e65100', wing: '#e65100', core: '#fff59d', hpMul: 1.7 }
   ];
 
-  let bestScore = Number(localStorage.getItem(STORAGE_BEST)) || 0;
-  let muted = localStorage.getItem(STORAGE_MUTE) === '1';
-  let difficulty = localStorage.getItem(STORAGE_DIFF) || 'normal';
+  // Storage can throw (blocked site data) or hold stale values; neither may stop the game.
+  function storeGet(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+  function storeSet(key, value) { try { localStorage.setItem(key, value); } catch (e) { /* ignore */ } }
+  function isDifficulty(name) { return Object.prototype.hasOwnProperty.call(DIFFICULTIES, name); }
+
+  let bestScore = Number(storeGet(STORAGE_BEST)) || 0;
+  let muted = storeGet(STORAGE_MUTE) === '1';
+  const savedDiff = storeGet(STORAGE_DIFF);
+  let difficulty = isDifficulty(savedDiff) ? savedDiff : 'normal';
   const reducedMotionPreferred = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let reducedMotion = localStorage.getItem(STORAGE_REDUCED) !== null
-    ? localStorage.getItem(STORAGE_REDUCED) === '1'
-    : reducedMotionPreferred;
+  const savedReduced = storeGet(STORAGE_REDUCED);
+  let reducedMotion = savedReduced !== null ? savedReduced === '1' : reducedMotionPreferred;
   bestEl.textContent = bestScore;
   updateMuteBtn();
   updateMotionBtn();
@@ -534,7 +546,7 @@
   }
   motionBtn.addEventListener('click', () => {
     reducedMotion = !reducedMotion;
-    localStorage.setItem(STORAGE_REDUCED, reducedMotion ? '1' : '0');
+    storeSet(STORAGE_REDUCED, reducedMotion ? '1' : '0');
     updateMotionBtn();
     announce(reducedMotion ? 'Reduced motion enabled' : 'Reduced motion disabled');
   });
@@ -557,7 +569,9 @@
         masterGain.connect(compressor).connect(audioCtx.destination);
       } catch (e) { audioCtx = null; }
     }
-    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    if (audioCtx && audioCtx.state !== 'running' && audioCtx.state !== 'closed') {
+      audioCtx.resume().catch(() => {});
+    }
   }
   function panFor(x) {
     return x == null ? 0 : Math.max(-1, Math.min(1, (x / canvas.width) * 2 - 1));
@@ -708,19 +722,25 @@
     flashEl.classList.add('bomb');
   }
 
+  // With reduced motion the CSS animation is off, so these are shown statically and hidden by timer.
   let comboPopTimer = null;
   function showComboPop(text) {
     comboPopEl.textContent = text;
     comboPopEl.classList.remove('show');
     void comboPopEl.offsetWidth;
     comboPopEl.classList.add('show');
+    clearTimeout(comboPopTimer);
+    if (reducedMotion) comboPopTimer = setTimeout(() => comboPopEl.classList.remove('show'), 900);
   }
 
+  let stageBannerTimer = null;
   function showStageBanner(text) {
     stageBannerEl.textContent = text;
     stageBannerEl.classList.remove('show');
     void stageBannerEl.offsetWidth;
     stageBannerEl.classList.add('show');
+    clearTimeout(stageBannerTimer);
+    if (reducedMotion) stageBannerTimer = setTimeout(() => stageBannerEl.classList.remove('show'), 2000);
   }
 
   let shakeTime = 0, shakeMag = 0;
@@ -734,23 +754,25 @@
   }
   muteBtn.addEventListener('click', () => {
     muted = !muted;
-    localStorage.setItem(STORAGE_MUTE, muted ? '1' : '0');
+    storeSet(STORAGE_MUTE, muted ? '1' : '0');
     updateMuteBtn();
   });
 
   function setDifficulty(name) {
+    if (!isDifficulty(name)) name = 'normal';
     difficulty = name;
-    localStorage.setItem(STORAGE_DIFF, name);
+    storeSet(STORAGE_DIFF, name);
     diffButtons.forEach(b => b.classList.toggle('active', b.dataset.diff === name));
   }
   diffButtons.forEach(b => b.addEventListener('click', () => {
-    if (running && !paused) return;
+    if (running) return; // lives/bombs are fixed at run start, so difficulty can't change mid-run
     setDifficulty(b.dataset.diff);
     sfx.uiClick();
   }));
 
   // ---------- Canvas sizing ----------
   const BASE_W = 480, BASE_H = 720;
+  let needsRedraw = false; // resizing clears the bitmap; repaint on the next frame if the game is frozen
   function resize() {
     const maxW = window.innerWidth;
     const maxH = window.innerHeight;
@@ -759,6 +781,7 @@
     canvas.height = BASE_H;
     canvas.style.width = Math.floor(BASE_W * scale) + 'px';
     canvas.style.height = Math.floor(BASE_H * scale) + 'px';
+    needsRedraw = true;
   }
   resize();
   window.addEventListener('resize', resize);
@@ -769,11 +792,29 @@
   window.addEventListener('keydown', e => {
     keys[e.code] = true;
     if (e.code === 'Space') e.preventDefault();
+    if (e.repeat) return; // one action per physical press, not per OS auto-repeat
     if (e.code === 'KeyP' || e.code === 'Escape') togglePause();
     if (e.code === 'KeyX' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') useBomb();
     ensureAudio();
   });
   window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+  // Losing focus can swallow keyup events, so drop held input and pause a live run.
+  function releaseInput() {
+    for (const k in keys) keys[k] = false;
+    firing = false;
+    joystickEnd();
+  }
+  window.addEventListener('blur', () => {
+    releaseInput();
+    if (running && !paused && !gameOver) togglePause();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      releaseInput();
+      if (running && !paused && !gameOver) togglePause();
+    }
+  });
 
   const isTouchDevice = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
   if (isTouchDevice) touchControls.classList.add('enabled');
@@ -828,6 +869,7 @@
 
   fireBtn.addEventListener('touchstart', e => { e.preventDefault(); ensureAudio(); firing = true; }, { passive: false });
   fireBtn.addEventListener('touchend', e => { e.preventDefault(); firing = false; }, { passive: false });
+  fireBtn.addEventListener('touchcancel', () => { firing = false; });
   fireBtn.addEventListener('mousedown', () => { firing = true; });
   window.addEventListener('mouseup', () => { firing = false; });
   bombBtn.addEventListener('touchstart', e => { e.preventDefault(); ensureAudio(); useBomb(); }, { passive: false });
@@ -866,6 +908,7 @@
   let bombCount = 0, maxBombs = 2, bombFlashTimer = 0;
   let spawnTimer = 0, frame = 0, kills = 0, stage = 1, stageKills = 0, bossWarned = false;
   let chain = 0, chainTimer = 0, multiplier = 1;
+  let bossCountdown = 0, gameTime = 0; // game-time clocks: they pause with the game and reset per run
   let lastTime = 0;
 
   function weaponLabel() {
@@ -893,6 +936,10 @@
     stage = 1;
     stageKills = 0;
     bossWarned = false;
+    bossCountdown = 0;
+    gameTime = 0;
+    shakeTime = 0; // don't carry death-shake into the new run
+    shakeMag = 0;
     chain = 0;
     chainTimer = 0;
     multiplier = 1;
@@ -1147,6 +1194,7 @@
 
   function update(dt) {
     frame++;
+    gameTime += dt;
     const d = DIFFICULTIES[difficulty];
 
     let mvx = 0, mvy = 0;
@@ -1188,8 +1236,12 @@
     bullets.forEach(b => { b.y -= b.speed * dt; if (b.vx) b.x += b.vx * dt; });
     bullets = bullets.filter(b => b.y > -20 && b.x > -20 && b.x < canvas.width + 20);
 
-    enemyBullets.forEach(b => { b.y += b.speed * dt; if (b.vx) b.x += b.vx * dt; });
-    enemyBullets = enemyBullets.filter(b => b.y < canvas.height + 20);
+    enemyBullets.forEach(b => {
+      if (b.radial) { b.x += b.dx * dt; b.y += b.dy * dt; } // boss patterns carry velocity, not speed
+      else { b.y += b.speed * dt; if (b.vx) b.x += b.vx * dt; }
+    });
+    enemyBullets = enemyBullets.filter(b =>
+      b.y < canvas.height + 40 && b.y > -40 && b.x > -40 && b.x < canvas.width + 40);
 
     powerUps.forEach(p => p.y += p.speed * dt);
     powerUps = powerUps.filter(p => p.y < canvas.height + 20);
@@ -1198,19 +1250,23 @@
       spawnTimer -= dt * 60;
       if (spawnTimer <= 0) {
         spawnEnemy();
-        const difficultyRamp = Math.floor(frame / 300) * 4;
+        const difficultyRamp = Math.floor(gameTime / 5) * 4;
         spawnTimer = Math.max(d.spawnMin, d.spawnBase - difficultyRamp);
       }
       if (stageKills >= KILLS_PER_STAGE && !bossWarned) {
         bossWarned = true;
-        setTimeout(() => { if (running && !gameOver) spawnBoss(); }, 1200);
+        bossCountdown = 1.2;
+      }
+      if (bossWarned && bossCountdown > 0) {
+        bossCountdown -= dt;
+        if (bossCountdown <= 0) spawnBoss();
       }
     }
 
     enemies.forEach(en => {
       en.y += en.speed * dt * 60;
       if (en.weave) {
-        en.x = en.baseX + Math.sin((frame * 0.05) + en.weaveSeed) * 60;
+        en.x = en.baseX + Math.sin(gameTime * 3 + en.weaveSeed) * 60;
         en.x = Math.max(en.w / 2, Math.min(canvas.width - en.w / 2, en.x));
       }
       en.shootTimer -= dt * 60;
@@ -1233,8 +1289,10 @@
       const en = enemies[i];
       for (let j = bullets.length - 1; j >= 0; j--) {
         const b = bullets[j];
+        if (b.hitSet && b.hitSet.has(en)) continue; // a laser hits each target once
         if (rectsOverlap(en, b)) {
           en.hp--;
+          if (b.laser) (b.hitSet || (b.hitSet = new Set())).add(en);
           spawnExplosion(b.x, b.y, '#ffcc80', 4);
           if (!b.laser || b.pierce <= 0) { bullets.splice(j, 1); } else { b.pierce--; }
           if (en.hp <= 0) {
@@ -1255,8 +1313,10 @@
     if (boss && !boss.entering) {
       for (let j = bullets.length - 1; j >= 0; j--) {
         const b = bullets[j];
+        if (b.hitSet && b.hitSet.has(boss)) continue;
         if (rectsOverlap(boss, b)) {
           boss.hp -= 3;
+          if (b.laser) (b.hitSet || (b.hitSet = new Set())).add(boss);
           spawnExplosion(b.x, b.y, '#ff9de2', 3);
           if (!b.laser || b.pierce <= 0) { bullets.splice(j, 1); } else { b.pierce--; }
           sfx.bossHit(boss.x);
@@ -1287,6 +1347,7 @@
     }
 
     for (let i = powerUps.length - 1; i >= 0; i--) {
+      if (gameOver) break; // the run ended this frame; no pickups after game over
       if (rectsOverlap(powerUps[i], player)) {
         applyPowerUp(powerUps[i].type);
         powerUps.splice(i, 1);
@@ -1433,9 +1494,6 @@
       if (b.attackTimer <= 0) { b.telegraph = 22; sfx.bossTelegraph(); }
     }
 
-    enemyBullets.forEach(eb => {
-      if (eb.radial) { eb.x += eb.dx * dt; eb.y += eb.dy * dt; }
-    });
   }
 
   function killBoss() {
@@ -1474,7 +1532,7 @@
     const isNewBest = score > bestScore;
     if (isNewBest) {
       bestScore = score;
-      localStorage.setItem(STORAGE_BEST, String(bestScore));
+      storeSet(STORAGE_BEST, String(bestScore));
     }
     overlayTitle.textContent = 'Game Over';
     overlaySub.hidden = true;
@@ -1648,6 +1706,10 @@
       update(dt);
       if (shakeTime > 0) shakeTime -= dt;
       draw();
+      needsRedraw = false;
+    } else if (needsRedraw && player) {
+      draw();
+      needsRedraw = false;
     }
     requestAnimationFrame(loop);
   }
