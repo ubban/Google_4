@@ -68,6 +68,7 @@
   #bombs span.have { opacity: 1; }
   #weaponStat .val { color: #7CFC00; }
   #multStat .val { color: #ff8a65; }
+  #shieldStat .val { color: #40c4ff; }
   @keyframes heartBeat {
     0%, 100% { transform: scale(1); }
     50% { transform: scale(1.25); }
@@ -369,6 +370,7 @@
     <div class="stat"><span class="label">Best</span><span class="val" id="best">0</span></div>
     <div class="stat" id="multStat"><span class="label">x</span><span class="val" id="mult">1</span></div>
     <div class="stat" id="weaponStat"><span class="label" id="weaponName">VULCAN</span><span class="val" id="weaponLvl">1</span></div>
+    <div class="stat" id="shieldStat" hidden><span class="label">🛡</span><span class="val" id="shieldVal">0</span></div>
     <div class="stat" id="hearts"></div>
     <div class="stat" id="bombs"></div>
   </div>
@@ -401,7 +403,7 @@
   <div id="overlay">
     <div id="overlayCard">
       <h1 id="overlayTitle"><span id="titleIcon">✈️</span>Sky Fighter</h1>
-      <p id="overlaySub">Blast through stages, collect weapon power-ups, and detonate smart bombs to survive the boss squadrons.</p>
+      <p id="overlaySub">Blast through stages, collect weapon power-ups and shields, and detonate smart bombs to survive the boss squadrons.</p>
       <p id="newBest" hidden>🏆 New Best Score!</p>
       <div id="statsRow" hidden>
         <div>Score: <b id="finalScore">0</b></div>
@@ -459,6 +461,8 @@
   const bossBarWrap = document.getElementById('bossBarWrap');
   const bossBarFill = document.getElementById('bossBarFill');
   const bossNameEl = document.getElementById('bossName');
+  const shieldStatEl = document.getElementById('shieldStat');
+  const shieldValEl = document.getElementById('shieldVal');
 
   const STORAGE_BEST = 'skyfighter.bestScore';
   const STORAGE_MUTE = 'skyfighter.muted';
@@ -489,6 +493,7 @@
   };
 
   const KILLS_PER_STAGE = 18;
+  const SHIELD_DURATION = 8; // seconds a shield pickup protects the plane
 
   const THEMES = [
     { sky: ['#0d2f5e', '#1e6fd8', '#7fc1ff'], cloud: '255,255,255', sun: '255,255,220', name: 'Daylight Front' },
@@ -668,6 +673,10 @@
     },
     stageClear: () => {
       [523, 659, 784, 1047].forEach((f, i) => beep(f, 0.2, 'triangle', 0.095, { delay: i * 0.09, filterFreq: 5000 }));
+    },
+    shieldBreak: () => {
+      noiseBurst(0.2, 0.12, { filterFreq: 3000 });
+      beep(1400, 0.18, 'sine', 0.1, { sweepTo: 300 });
     },
     uiClick: () => beep(720, 0.05, 'square', 0.04, { filterFreq: 3400 }),
     gameover: () => {
@@ -868,13 +877,23 @@
   let chain = 0, chainTimer = 0, multiplier = 1;
   let lastTime = 0;
 
+  // Shield HUD readout; only touches the DOM when the displayed second changes.
+  let lastShieldSec = -1;
+  function updateShieldHud() {
+    const sec = player && player.shield > 0 ? Math.ceil(player.shield) : 0;
+    if (sec === lastShieldSec) return;
+    lastShieldSec = sec;
+    shieldStatEl.hidden = sec === 0;
+    shieldValEl.textContent = sec;
+  }
+
   function weaponLabel() {
     return player.weapon === 'laser' ? 'LASER' : 'VULCAN';
   }
 
   function resetGame() {
     const d = DIFFICULTIES[difficulty];
-    player = { x: canvas.width / 2, y: canvas.height - 100, w: 40, h: 40, speed: 260, cooldown: 0, rapid: 0, weapon: 'vulcan', level: 1, invuln: 0 };
+    player = { x: canvas.width / 2, y: canvas.height - 100, w: 40, h: 40, speed: 260, cooldown: 0, rapid: 0, weapon: 'vulcan', level: 1, invuln: 0, shield: 0 };
     bullets = [];
     enemies = [];
     enemyBullets = [];
@@ -907,6 +926,7 @@
     pauseBtn.textContent = '⏸';
     bossBarWrap.classList.remove('show');
     kills = 0;
+    updateShieldHud();
     showStageBanner('STAGE 1');
   }
 
@@ -1063,6 +1083,8 @@
       powerUps.push({ x, y, w: 20, h: 20, speed: 90, type: 'bomb' });
     } else if (r < 0.34) {
       powerUps.push({ x, y, w: 20, h: 20, speed: 90, type: 'weapon' });
+    } else if (r < 0.40) {
+      powerUps.push({ x, y, w: 22, h: 22, speed: 90, type: 'shield' });
     }
   }
 
@@ -1172,6 +1194,10 @@
     player.y = Math.max(player.h / 2, Math.min(canvas.height - player.h / 2, player.y));
 
     if (player.invuln > 0) player.invuln -= dt;
+    if (player.shield > 0) {
+      player.shield = Math.max(0, player.shield - dt);
+      updateShieldHud();
+    }
     if (player.cooldown > 0) player.cooldown -= dt;
     const wantsFire = keys['Space'] || firing;
     const fireDelay = player.weapon === 'laser' ? 0.1 : 0.15;
@@ -1308,6 +1334,9 @@
     } else if (type === 'bomb') {
       bombCount = Math.min(maxBombs, bombCount + 1);
       renderBombs(bombCount, maxBombs);
+    } else if (type === 'shield') {
+      player.shield = SHIELD_DURATION;
+      updateShieldHud();
     } else if (type === 'weapon') {
       if (player.level < 3) {
         player.level++;
@@ -1455,6 +1484,17 @@
 
   function loseLife() {
     if (gameOver || player.invuln > 0) return;
+    if (player.shield > 0) {
+      // The shield soaks this hit instead of costing a life or breaking the chain.
+      player.shield = 0;
+      updateShieldHud();
+      player.invuln = 1.0;
+      spawnExplosion(player.x, player.y, '#40c4ff', 16);
+      screenShake(6, 0.2);
+      sfx.shieldBreak();
+      announce('Shield absorbed a hit');
+      return;
+    }
     lives--;
     player.invuln = 1.5;
     breakChain();
@@ -1558,6 +1598,26 @@
       drawPlane(player.x, player.y, player.w, player.h, '#2196f3', '#1256a3', true);
     }
 
+    if (player.shield > 0 && (player.shield > 2 || Math.floor(frame / 6) % 2 === 0)) {
+      // Shield bubble; flickers during the last 2 seconds to warn it is about to expire.
+      const pulse = 1 + Math.sin(frame * 0.2) * 0.05;
+      ctx.save();
+      ctx.translate(player.x, player.y);
+      ctx.scale(pulse, pulse);
+      ctx.globalAlpha = 0.28;
+      ctx.fillStyle = '#40c4ff';
+      ctx.beginPath();
+      ctx.arc(0, 0, player.w * 0.85, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = '#b3e5fc';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, player.w * 0.85, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     if (mouseActive && running && !paused) {
       ctx.save();
       ctx.strokeStyle = 'rgba(255,255,255,0.5)';
@@ -1618,10 +1678,17 @@
       ctx.save();
       ctx.translate(p.x, p.y);
       ctx.rotate(frame * 0.1);
-      const color = p.type === 'life' ? '#ff5252' : p.type === 'bomb' ? '#ffc107' : '#7CFC00';
+      const color = p.type === 'life' ? '#ff5252' : p.type === 'bomb' ? '#ffc107' : p.type === 'shield' ? '#40c4ff' : '#7CFC00';
       if (glow) { ctx.shadowColor = color; ctx.shadowBlur = 10; }
       ctx.fillStyle = color;
-      ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+      if (p.type === 'shield') {
+        // Shields are drawn as orbs so they read differently from the square pickups.
+        ctx.beginPath();
+        ctx.arc(0, 0, p.w / 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+      }
       ctx.restore();
     });
 
