@@ -61,7 +61,7 @@ Changing a key name or value format will orphan existing players' saved data, so
 There is no automated test suite or linter configured. Before calling a change done:
 
 1. Open the page in a browser (or use the Playwright/Chromium setup available in this environment) and confirm there are no console errors on load.
-2. Exercise the affected path: start a game, play a few seconds, and check the change, plus pause (`P`), bomb, and game over if they could be affected.
+2. Exercise the affected path: start a game, play a few seconds, and check the change, plus pause (`P` or `Escape`), bomb, and game over if they could be affected.
 3. Check the touch layout at phone width if you touched CSS or the HUD.
 4. For tuning changes, play at least one full stage on each difficulty you touched, or reason explicitly about the numbers you changed.
 
