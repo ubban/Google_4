@@ -3,10 +3,18 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<meta name="description" content="Sky Fighter — a Raiden-style vertical shoot-'em-up. Switch weapons, drop smart bombs, and take down stage bosses.">
+<meta name="description" content="Sky Fighter — a Raiden-style vertical shoot-'em-up rendered with Three.js. Switch weapons, drop smart bombs, and take down stage bosses.">
 <meta name="theme-color" content="#0b1d3a">
 <title>Sky Fighter</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230b1d3a'/%3E%3Cpath d='M16 4l8 16-8-4-8 4z' fill='%231976d2'/%3E%3C/svg%3E">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+  }
+}
+</script>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -269,6 +277,7 @@
     transition: transform 0.1s ease, box-shadow 0.1s ease;
   }
   #startBtn:active { transform: scale(0.96); box-shadow: 0 2px 8px rgba(255,204,0,0.4); }
+  #startBtn:disabled { opacity: 0.4; cursor: not-allowed; }
   #diffRow { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; justify-content: center; }
   .diffBtn {
     padding: 8px 16px;
@@ -420,11 +429,15 @@
 </div>
 
 <script>
-(function () {
+(async function () {
   'use strict';
 
+  // The play field is BASE_W x BASE_H game units, y pointing down (same as the 2D original).
+  // Gameplay, hitboxes and input all work in these units. The renderer projects them with a
+  // perspective camera framed so the z = 0 plane maps 1:1 onto the field.
+  const BASE_W = 480, BASE_H = 720;
+
   const canvas = document.getElementById('gameCanvas');
-  const ctx = canvas.getContext('2d');
   const overlay = document.getElementById('overlay');
   const overlayTitle = document.getElementById('overlayTitle');
   const overlaySub = document.getElementById('overlaySub');
@@ -460,6 +473,24 @@
   const bossBarFill = document.getElementById('bossBarFill');
   const bossNameEl = document.getElementById('bossName');
 
+  // Load Three.js before anything else. If the CDN cannot be reached, say so on the overlay
+  // instead of leaving a start button that does nothing.
+  startBtn.disabled = true;
+  startBtn.textContent = 'Loading…';
+  let THREE, EffectComposer, RenderPass, UnrealBloomPass, OutputPass;
+  try {
+    THREE = await import('three');
+    ({ EffectComposer } = await import('three/addons/postprocessing/EffectComposer.js'));
+    ({ RenderPass } = await import('three/addons/postprocessing/RenderPass.js'));
+    ({ UnrealBloomPass } = await import('three/addons/postprocessing/UnrealBloomPass.js'));
+    ({ OutputPass } = await import('three/addons/postprocessing/OutputPass.js'));
+  } catch (err) {
+    console.error('Sky Fighter: could not load Three.js', err);
+    overlaySub.textContent = 'Could not load the 3D engine from cdn.jsdelivr.net. Check your connection and reload the page.';
+    startBtn.textContent = 'Start Game';
+    return;
+  }
+
   const STORAGE_BEST = 'skyfighter.bestScore';
   const STORAGE_MUTE = 'skyfighter.muted';
   const STORAGE_DIFF = 'skyfighter.difficulty';
@@ -471,15 +502,20 @@
   }
 
   // ---------- Adaptive performance ----------
-  let quality = 0; // 0 = full, 1 = medium, 2 = low
+  let quality = 0; // 0 = full (bloom, sharpest), 1 = medium, 2 = low
   const frameTimes = [];
   function trackPerf(dt) {
     frameTimes.push(dt);
     if (frameTimes.length > 45) frameTimes.shift();
     if (frameTimes.length < 45) return;
     const avg = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
+    const before = quality;
     if (avg > 1 / 40 && quality < 2) quality++;
     else if (avg < 1 / 56 && quality > 0) quality--;
+    if (quality !== before) {
+      frameTimes.length = 0; // measure the new tier from scratch before stepping again
+      applyPixelRatio();
+    }
   }
 
   const DIFFICULTIES = {
@@ -560,7 +596,7 @@
     if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
   }
   function panFor(x) {
-    return x == null ? 0 : Math.max(-1, Math.min(1, (x / canvas.width) * 2 - 1));
+    return x == null ? 0 : Math.max(-1, Math.min(1, (x / BASE_W) * 2 - 1));
   }
   // opts: { sweepTo, filterType, filterFreq, pan, delay }
   function beep(freq, dur, type, vol, opts) {
@@ -708,7 +744,6 @@
     flashEl.classList.add('bomb');
   }
 
-  let comboPopTimer = null;
   function showComboPop(text) {
     comboPopEl.textContent = text;
     comboPopEl.classList.remove('show');
@@ -749,16 +784,475 @@
     sfx.uiClick();
   }));
 
+  // ---------- Three.js: camera, renderer, shared assets ----------
+  // A game unit at depth z is projected with scale D / (D - z). A point at depth z must be
+  // placed at (BASE_W/2 + (px - BASE_W/2) * k, ...) with k = (D - z) / D so it still lands on
+  // the same game coordinate on screen. Sizes of anything off the z = 0 plane are scaled by k.
+  const CAM_DIST = 900;
+  const FOV_DEG = THREE.MathUtils.radToDeg(2 * Math.atan((BASE_H / 2) / CAM_DIST));
+  const Z = { sky: -300, cloudFar: -160, cloudNear: -70, pickup: 3, fx: 6, spark: 8, reticle: 12 };
+  const PARTICLE_CAP = 900;
+
+  function depthScale(z) { return (CAM_DIST - z) / CAM_DIST; }
+  // Writes the world position of game point (px, py) at depth z into target (no allocation).
+  function setAt(target, px, py, z) {
+    const k = depthScale(z);
+    return target.set(BASE_W / 2 + (px - BASE_W / 2) * k, BASE_H / 2 + (BASE_H / 2 - py) * k, z);
+  }
+  function at(px, py, z) { return setAt(new THREE.Vector3(), px, py, z); }
+  const K_FX = depthScale(Z.fx);
+  const K_PICK = depthScale(Z.pickup);
+  const K_SPARK = depthScale(Z.spark);
+  const K_RET = depthScale(Z.reticle);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(FOV_DEG, BASE_W / BASE_H, 200, 2500);
+  camera.position.set(BASE_W / 2, BASE_H / 2, CAM_DIST);
+  camera.lookAt(BASE_W / 2, BASE_H / 2, 0);
+
+  let renderer = null, composer = null;
+  let displayScale = 1;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    renderer.setSize(BASE_W, BASE_H, false);
+    renderer.setClearColor(0x05122b, 1);
+  } catch (err) {
+    console.error('Sky Fighter: WebGL 2 is unavailable', err);
+    renderer = null;
+  }
+  // The bloom chain is optional: if it cannot be built, the game renders directly.
+  if (renderer) {
+    try {
+      composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(BASE_W, BASE_H, { samples: 4 }));
+      composer.addPass(new RenderPass(scene, camera));
+      composer.addPass(new UnrealBloomPass(new THREE.Vector2(BASE_W, BASE_H), 0.55, 0.5, 0.78));
+      composer.addPass(new OutputPass());
+    } catch (err) {
+      console.warn('Sky Fighter: bloom unavailable, rendering without it', err);
+      composer = null;
+    }
+  }
+
+  // Caches: geometry and materials are shared between instances and never disposed.
+  const geoCache = new Map(), matCache = new Map();
+  function geo(key, make) { let g = geoCache.get(key); if (!g) { g = make(); geoCache.set(key, g); } return g; }
+  function mat(key, make) { let m = matCache.get(key); if (!m) { m = make(); matCache.set(key, m); } return m; }
+  const litMat = hex => mat('lit:' + hex, () => new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.12, roughness: 0.42, metalness: 0.12 }));
+  const glowMat = hex => mat('glow:' + hex, () => new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.7, roughness: 0.3 }));
+  const basicMat = (key, color, opts) => mat('basic:' + key, () => new THREE.MeshBasicMaterial(Object.assign({ color }, opts || {})));
+  const UNIT_BOX = () => geo('unitBox', () => new THREE.BoxGeometry(1, 1, 1));
+  const UNIT_SPHERE = () => geo('unitSphere', () => new THREE.SphereGeometry(1, 12, 9));
+  const UNIT_PLANE = () => geo('unitPlane', () => new THREE.PlaneGeometry(1, 1));
+
+  const EXTRUDE = { depth: 4, bevelEnabled: true, bevelThickness: 1, bevelSize: 0.8, bevelSegments: 2, curveSegments: 8 };
+  function shapeOf(pts) {
+    const s = new THREE.Shape();
+    pts.forEach(([x, y], i) => (i === 0 ? s.moveTo(x, y) : s.lineTo(x, y)));
+    s.closePath();
+    return s;
+  }
+
+  // Plane model in game coordinates: nose up at flip = 1 (player), nose down at flip = -1 (enemies).
+  function planeGroup(w, h, color, dark, flip, withFlame) {
+    const g = new THREE.Group();
+    const s = flip;
+    const T = pts => pts.map(([x, y]) => [x, y * s]);
+    const wings = geo(`wings:${w}:${h}:${flip}`, () => new THREE.ExtrudeGeometry([
+      shapeOf(T([[-w / 2, -h / 3], [-w / 6, 0], [-w / 6, -h / 4]])),
+      shapeOf(T([[w / 2, -h / 3], [w / 6, 0], [w / 6, -h / 4]]))
+    ], EXTRUDE));
+    const body = geo(`body:${w}:${h}:${flip}`, () => new THREE.ExtrudeGeometry(
+      shapeOf(T([[0, h / 2], [w / 4, -h / 3], [w / 4.5, -h / 2.1], [-w / 4.5, -h / 2.1], [-w / 4, -h / 3]])), EXTRUDE));
+    const tail = geo(`tail:${w}:${h}:${flip}`, () => new THREE.ExtrudeGeometry(
+      shapeOf(T([[0, -h / 3.2], [w / 10, -h / 1.9], [-w / 10, -h / 1.9]])), EXTRUDE));
+    const canopy = new THREE.Mesh(UNIT_SPHERE(), mat('canopy', () => new THREE.MeshStandardMaterial({
+      color: '#c8ebff', emissive: '#c8ebff', emissiveIntensity: 0.15, transparent: true, opacity: 0.85, roughness: 0.15, metalness: 0.1
+    })));
+    canopy.scale.set(w / 9, h / 6, 3);
+    canopy.position.set(0, s * h / 8, 4);
+    g.add(new THREE.Mesh(wings, litMat(dark)));
+    g.add(new THREE.Mesh(body, litMat(color)));
+    g.add(new THREE.Mesh(tail, litMat(dark)));
+    g.add(canopy);
+    if (withFlame) {
+      const flame = new THREE.Mesh(geo('flameCone', () => new THREE.ConeGeometry(0.5, 1, 10, 1, true)),
+        basicMat('flame', '#ffb347', { transparent: true, opacity: 0.75, blending: THREE.AdditiveBlending, depthWrite: false }));
+      flame.rotation.z = Math.PI; // apex points away from the plane
+      flame.position.z = -2;
+      g.add(flame);
+      g.userData.flame = flame;
+    }
+    return g;
+  }
+
+  // ---------- Sky, clouds and lights (built once, themed per stage) ----------
+  let gPlayer, gBullets, gEnemyBullets, gEnemies, gBoss, gPowerUps, gReticle, particleMesh;
+  let sky = null, skyTex = null, skyCanvas = null, skyCtx = null;
+  let themeIndex = -1;
+  const cloudLayers = [];
+  const clouds = [];
+  let bgTime = 0;
+
+  function paintSky(theme) {
+    const W = skyCanvas.width, H = skyCanvas.height, g = skyCtx;
+    const grd = g.createLinearGradient(0, 0, 0, H);
+    grd.addColorStop(0, theme.sky[0]);
+    grd.addColorStop(0.45, theme.sky[1]);
+    grd.addColorStop(1, theme.sky[2]);
+    g.fillStyle = grd;
+    g.fillRect(0, 0, W, H);
+    const sx = W * 0.8, sy = H * (70 / BASE_H), sr = W * (160 / BASE_W);
+    const sun = g.createRadialGradient(sx, sy, W * (5 / BASE_W), sx, sy, sr);
+    sun.addColorStop(0, `rgba(${theme.sun},0.55)`);
+    sun.addColorStop(1, `rgba(${theme.sun},0)`);
+    g.fillStyle = sun;
+    g.fillRect(0, 0, W, H);
+    skyTex.needsUpdate = true;
+  }
+
+  function buildCloud(layer) {
+    const g = new THREE.Group();
+    const rx = layer.rx, ry = layer.ry;
+    // Same three-puff silhouette as the original 2D clouds, in game units.
+    const puffs = [[0, 0, 1, 1], [0.7, 0.2, 0.7, 0.8], [-0.7, 0.2, 0.7, 0.8]];
+    for (const [dx, dy, sx, sy] of puffs) {
+      const m = new THREE.Mesh(UNIT_SPHERE(), layer.mat);
+      m.position.set(dx * rx, -dy * ry, 0);
+      m.scale.set(sx * rx, sy * ry, ry * 0.6);
+      g.add(m);
+    }
+    return g;
+  }
+
+  function buildWorld() {
+    scene.add(new THREE.HemisphereLight(0xdcefff, 0x2a3b55, 1.2));
+    const key = new THREE.DirectionalLight(0xffffff, 1.6);
+    key.position.set(-260, 560, 700);
+    key.target.position.set(BASE_W / 2, BASE_H / 2, 0);
+    scene.add(key, key.target);
+
+    skyCanvas = document.createElement('canvas');
+    skyCanvas.width = 240;
+    skyCanvas.height = 360;
+    skyCtx = skyCanvas.getContext('2d');
+    skyTex = new THREE.CanvasTexture(skyCanvas);
+    skyTex.colorSpace = THREE.SRGBColorSpace;
+    // Oversized so screen shake never shows an edge.
+    const sk = depthScale(Z.sky) * 1.1;
+    sky = new THREE.Mesh(new THREE.PlaneGeometry(BASE_W * sk, BASE_H * sk),
+      new THREE.MeshBasicMaterial({ map: skyTex, depthWrite: false, depthTest: false }));
+    sky.position.copy(at(BASE_W / 2, BASE_H / 2, Z.sky));
+    sky.renderOrder = -10;
+    scene.add(sky);
+    themeIndex = 0;
+    paintSky(THEMES[0]);
+
+    const layerDefs = [
+      { z: Z.cloudFar, speed: 0.5, rx: 26, ry: 10, opacity: 0.35 },
+      { z: Z.cloudNear, speed: 1.2, rx: 36, ry: 14, opacity: 0.6 }
+    ];
+    for (const L of layerDefs) {
+      L.mat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: L.opacity, depthWrite: false });
+      cloudLayers.push(L);
+      for (let i = 0; i < 6; i++) {
+        const view = buildCloud(L);
+        scene.add(view);
+        clouds.push({ view, L, i });
+      }
+    }
+    setCloudColor(THEMES[0]);
+
+    gPlayer = new THREE.Group(); scene.add(gPlayer);
+    gBullets = new THREE.Group(); scene.add(gBullets);
+    gEnemyBullets = new THREE.Group(); scene.add(gEnemyBullets);
+    gEnemies = new THREE.Group(); scene.add(gEnemies);
+    gBoss = new THREE.Group(); scene.add(gBoss);
+    gPowerUps = new THREE.Group(); scene.add(gPowerUps);
+
+    particleMesh = new THREE.InstancedMesh(
+      geo('sparkSphere', () => new THREE.SphereGeometry(1, 6, 5)),
+      new THREE.MeshBasicMaterial({ blending: THREE.AdditiveBlending, transparent: true, depthWrite: false }),
+      PARTICLE_CAP);
+    particleMesh.count = 0;
+    particleMesh.frustumCulled = false;
+    scene.add(particleMesh);
+
+    gReticle = new THREE.Group();
+    const rMat = basicMat('reticle', '#ffffff', { transparent: true, opacity: 0.5, depthTest: false, depthWrite: false });
+    const ring = new THREE.Mesh(geo('reticleRing', () => new THREE.RingGeometry(9.25, 10.75, 32)), rMat);
+    gReticle.add(ring);
+    for (const [x, y, w, h] of [[-10, 0, 10, 1.5], [10, 0, 10, 1.5], [0, -10, 1.5, 10], [0, 10, 1.5, 10]]) {
+      const bar = new THREE.Mesh(UNIT_PLANE(), rMat);
+      bar.position.set(x, y, 0);
+      bar.scale.set(w, h, 1);
+      gReticle.add(bar);
+    }
+    gReticle.children.forEach(c => { c.renderOrder = 20; });
+    gReticle.visible = false;
+    scene.add(gReticle);
+  }
+
+  function setCloudColor(theme) {
+    for (const L of cloudLayers) L.mat.color.setStyle('rgb(' + theme.cloud + ')');
+  }
+
+  function syncWorld() {
+    const idx = (stage - 1) % THEMES.length;
+    if (idx !== themeIndex) {
+      themeIndex = idx;
+      paintSky(THEMES[idx]);
+      setCloudColor(THEMES[idx]);
+    }
+    for (const c of clouds) {
+      const L = c.L;
+      const cx = (80 + c.i * 160 + L.speed * 37) % BASE_W;
+      const cy = ((bgTime * L.speed * 60) + c.i * 130) % (BASE_H + 60) - 30;
+      setAt(c.view.position, cx, cy, L.z);
+      c.view.scale.setScalar(depthScale(L.z));
+    }
+  }
+
+  // ---------- Entity views ----------
+  // Each game object gets one view, created on first sight and removed once it leaves its list.
+  // Each pass stamps the live items with a fresh token; views whose item was not stamped are removed.
+  let syncToken = 0;
+  function syncList(list, parent, make, update) {
+    const token = ++syncToken;
+    for (const item of list) item.__token = token;
+    for (let i = parent.children.length - 1; i >= 0; i--) {
+      const c = parent.children[i];
+      if (c.userData.src.__token !== token) {
+        parent.remove(c);
+        (c.userData.owned || []).forEach(m => m.dispose());
+      }
+    }
+    for (const item of list) {
+      let v = item.__view;
+      if (!v) {
+        v = make(item);
+        v.userData.src = item;
+        item.__view = v;
+        parent.add(v);
+      }
+      update(v, item);
+    }
+  }
+
+  function buildPlayer() {
+    const g = planeGroup(40, 40, '#2196f3', '#1256a3', 1, true);
+    const aura = new THREE.Mesh(geo('auraDisc', () => new THREE.CircleGeometry(1, 36)),
+      basicMat('aura', '#40c4ff', { transparent: true, opacity: 0.3, blending: THREE.AdditiveBlending, depthWrite: false }));
+    aura.position.z = -3;
+    aura.scale.setScalar(40 * 0.8 * depthScale(-3));
+    aura.visible = false;
+    g.add(aura);
+    g.userData.aura = aura;
+    return g;
+  }
+  function updatePlayerView(v, p) {
+    setAt(v.position, p.x, p.y, 0);
+    v.visible = !(p.invuln > 0 && Math.floor(frame / 4) % 2 === 0);
+    v.userData.aura.visible = p.weapon === 'laser';
+    const flame = v.userData.flame;
+    if (flame) {
+      const len = p.h * 0.6 * (0.85 + 0.15 * Math.sin(frame * 0.7));
+      flame.scale.set(p.w / 4, len, p.w / 4);
+      flame.position.y = -p.h / 3 - len / 2;
+    }
+  }
+
+  function buildBullet(b) {
+    return new THREE.Mesh(UNIT_BOX(), b.laser
+      ? basicMat('laser', new THREE.Color('#b3e5fc').multiplyScalar(1.3))
+      : basicMat('vulcan', new THREE.Color('#ffee58').multiplyScalar(1.4)));
+  }
+  function updateBulletView(v, b) {
+    setAt(v.position, b.x, b.y, Z.fx);
+    v.scale.set(b.w * K_FX, b.h * K_FX, 2 * K_FX);
+  }
+
+  function buildEnemyBullet() {
+    return new THREE.Mesh(UNIT_SPHERE(), basicMat('enemyBullet', new THREE.Color('#ff5252').multiplyScalar(1.5)));
+  }
+  function updateEnemyBulletView(v, b) {
+    setAt(v.position, b.x, b.y, Z.fx);
+    v.scale.setScalar((b.w / 1.6) * K_FX);
+  }
+
+  function buildEnemy(en) {
+    const g = new THREE.Group();
+    g.add(planeGroup(en.w, en.h, en.color, en.dark, -1, false));
+    if (en.type === 'tank') {
+      const bg = new THREE.Mesh(UNIT_PLANE(), basicMat('hpBg', '#000000', { transparent: true, opacity: 0.4, depthWrite: false }));
+      const fill = new THREE.Mesh(UNIT_PLANE(), basicMat('hpFill', '#ff5252'));
+      bg.position.set(0, en.h / 2 + 8, 0);
+      bg.scale.set(en.w, 4, 1);
+      fill.position.set(0, en.h / 2 + 8, 0.1);
+      fill.scale.set(en.w, 4, 1);
+      g.add(bg, fill);
+      g.userData.fill = fill;
+    }
+    return g;
+  }
+  function updateEnemyView(v, en) {
+    setAt(v.position, en.x, en.y, 0);
+    if (en.type === 'tank' && v.userData.fill) {
+      const pct = Math.max(0, en.hp / ENEMY_TYPES.tank.hp);
+      v.userData.fill.scale.x = en.w * pct;
+      v.userData.fill.position.x = -en.w / 2 + (en.w * pct) / 2;
+    }
+  }
+
+  // Boss hull: one sphere with a vertical gradient baked into its vertex colours (top = hullTop).
+  function buildBoss(b) {
+    const d = b.design;
+    const w = b.w, h = b.h;
+    const g = new THREE.Group();
+    const wings = geo(`bossWings:${d.name}:${w}:${h}`, () => new THREE.ExtrudeGeometry([
+      shapeOf([[-w / 2, 0], [-w / 2.6, h / 3], [-w / 6, -h / 4]]),
+      shapeOf([[w / 2, 0], [w / 2.6, h / 3], [w / 6, -h / 4]])
+    ], { ...EXTRUDE, depth: 6 }));
+    g.add(new THREE.Mesh(wings, litMat(d.wing)));
+
+    const hull = geo(`bossHull:${d.name}`, () => {
+      const sg = new THREE.SphereGeometry(1, 28, 18);
+      const pos = sg.attributes.position;
+      const cols = new Float32Array(pos.count * 3);
+      const top = new THREE.Color(d.hullTop), bottom = new THREE.Color(d.hullBottom), c = new THREE.Color();
+      for (let i = 0; i < pos.count; i++) {
+        const t = (pos.getY(i) + 1) / 2;
+        c.copy(bottom).lerp(top, t);
+        cols[i * 3] = c.r; cols[i * 3 + 1] = c.g; cols[i * 3 + 2] = c.b;
+      }
+      sg.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+      return sg;
+    });
+    const hullMesh = new THREE.Mesh(hull, mat('bossHullMat:' + d.name, () => new THREE.MeshStandardMaterial({
+      vertexColors: true, roughness: 0.45, metalness: 0.2
+    })));
+    hullMesh.scale.set(w / 2.4, h / 2.1, 14); // flattened so the core and guns sit proud of it
+    g.add(hullMesh);
+
+    const coreMat = new THREE.MeshStandardMaterial({ color: d.core, emissive: d.core, emissiveIntensity: 0.9, transparent: true, opacity: 0.85, roughness: 0.3 });
+    const core = new THREE.Mesh(UNIT_SPHERE(), coreMat);
+    core.scale.set(w / 7, h / 6, 6);
+    core.position.set(0, h * 0.08, 15);
+    g.add(core);
+    g.userData.coreMat = coreMat;
+    g.userData.owned = [coreMat];
+
+    for (let i = -1; i <= 1; i += 2) {
+      const gun = new THREE.Mesh(UNIT_SPHERE(), basicMat('gun', '#ff5252'));
+      gun.scale.setScalar(w * 0.08);
+      gun.position.set(i * w * 0.32, -h * 0.28, 12);
+      g.add(gun);
+    }
+    return g;
+  }
+  function updateBossView(v, b) {
+    setAt(v.position, b.x, b.y, 0);
+    const m = v.userData.coreMat;
+    if (b.telegraph > 0) {
+      m.color.set('#ffffff');
+      m.emissive.set('#ffffff');
+      m.opacity = 0.6 + Math.sin(frame * 0.6) * 0.4;
+    } else {
+      m.color.set(b.design.core);
+      m.emissive.set(b.design.core);
+      m.opacity = 0.85;
+    }
+  }
+
+  const POWERUP_COLOR = { life: '#ff5252', bomb: '#ffc107', weapon: '#7CFC00' };
+  function buildPowerUp(p) {
+    return new THREE.Mesh(UNIT_BOX(), glowMat(POWERUP_COLOR[p.type]));
+  }
+  function updatePowerUpView(v, p) {
+    setAt(v.position, p.x, p.y, Z.pickup);
+    v.scale.set(p.w * K_PICK, p.h * K_PICK, 8 * K_PICK);
+    v.rotation.set(0.5 * Math.sin(frame * 0.05), 0, frame * 0.1);
+  }
+
+  function syncParticles() {
+    const dummy = syncParticles.dummy || (syncParticles.dummy = new THREE.Object3D());
+    const tmp = syncParticles.tmp || (syncParticles.tmp = new THREE.Color());
+    let n = 0;
+    for (const p of particles) {
+      if (n >= PARTICLE_CAP) break;
+      const t = Math.max(p.life / p.maxLife, 0);
+      setAt(dummy.position, p.x, p.y, Z.spark);
+      dummy.scale.setScalar((3 * t + 1) * K_SPARK);
+      dummy.updateMatrix();
+      particleMesh.setMatrixAt(n, dummy.matrix);
+      tmp.copy(p.rgb).multiplyScalar(t);
+      particleMesh.setColorAt(n, tmp);
+      n++;
+    }
+    particleMesh.count = n;
+    particleMesh.instanceMatrix.needsUpdate = true;
+    if (particleMesh.instanceColor) particleMesh.instanceColor.needsUpdate = true;
+  }
+
+  function syncReticle() {
+    const show = mouseActive && running && !paused;
+    gReticle.visible = show;
+    if (!show) return;
+    setAt(gReticle.position, mouseTarget.x, mouseTarget.y, Z.reticle);
+    gReticle.scale.setScalar(K_RET);
+  }
+
+  function syncCamera() {
+    let sx = 0, sy = 0;
+    if (shakeTime > 0 && !paused) {
+      sx = (Math.random() - 0.5) * shakeMag;
+      sy = (Math.random() - 0.5) * shakeMag;
+    }
+    camera.position.set(BASE_W / 2 + sx, BASE_H / 2 + sy, CAM_DIST);
+    camera.lookAt(BASE_W / 2 + sx, BASE_H / 2 + sy, 0);
+  }
+
+  function syncScene() {
+    syncWorld();
+    syncList(player ? [player] : [], gPlayer, buildPlayer, updatePlayerView);
+    syncList(bullets, gBullets, buildBullet, updateBulletView);
+    syncList(enemyBullets, gEnemyBullets, buildEnemyBullet, updateEnemyBulletView);
+    syncList(enemies, gEnemies, buildEnemy, updateEnemyView);
+    syncList(boss ? [boss] : [], gBoss, buildBoss, updateBossView);
+    syncList(powerUps, gPowerUps, buildPowerUp, updatePowerUpView);
+    syncParticles();
+    syncReticle();
+    syncCamera();
+  }
+
+  function applyPixelRatio() {
+    if (!renderer) return;
+    const cap = quality === 0 ? 2 : quality === 1 ? 1.5 : 1;
+    const pr = Math.max(1, Math.min(cap, (window.devicePixelRatio || 1) * displayScale));
+    renderer.setPixelRatio(pr);
+    renderer.setSize(BASE_W, BASE_H, false);
+    if (composer) {
+      composer.setPixelRatio(pr);
+      composer.setSize(BASE_W, BASE_H);
+    }
+  }
+
+  function renderFrame() {
+    if (!renderer) return;
+    if (quality === 0 && composer) composer.render();
+    else renderer.render(scene, camera);
+  }
+
+  if (renderer) buildWorld();
+
   // ---------- Canvas sizing ----------
-  const BASE_W = 480, BASE_H = 720;
   function resize() {
     const maxW = window.innerWidth;
     const maxH = window.innerHeight;
     const scale = Math.min(maxW / BASE_W, maxH / BASE_H, 1.6);
-    canvas.width = BASE_W;
-    canvas.height = BASE_H;
+    displayScale = scale;
     canvas.style.width = Math.floor(BASE_W * scale) + 'px';
     canvas.style.height = Math.floor(BASE_H * scale) + 'px';
+    applyPixelRatio();
   }
   resize();
   window.addEventListener('resize', resize);
@@ -836,12 +1330,12 @@
   // Mouse steering: the plane glides toward the pointer while it hovers the canvas.
   // Keyboard/joystick input always takes priority when active, so the two never fight.
   let mouseActive = false;
-  const mouseTarget = { x: canvas.width / 2, y: canvas.height - 100 };
+  const mouseTarget = { x: BASE_W / 2, y: BASE_H - 100 };
   function canvasPointFromEvent(e) {
     const rect = canvas.getBoundingClientRect();
     return {
-      x: (e.clientX - rect.left) * (canvas.width / rect.width),
-      y: (e.clientY - rect.top) * (canvas.height / rect.height)
+      x: (e.clientX - rect.left) * (BASE_W / rect.width),
+      y: (e.clientY - rect.top) * (BASE_H / rect.height)
     };
   }
   canvas.addEventListener('mousemove', e => {
@@ -861,7 +1355,9 @@
   canvas.addEventListener('mouseleave', () => { mouseActive = false; });
 
   // ---------- Game state ----------
-  let player, bullets, enemies, enemyBullets, particles, powerUps, boss;
+  // Lists start empty so the title-screen render loop can draw them before the first run.
+  let player = null, boss = null;
+  let bullets = [], enemies = [], enemyBullets = [], particles = [], powerUps = [];
   let score = 0, lives = 3, maxLives = 3, running = false, paused = false, gameOver = false;
   let bombCount = 0, maxBombs = 2, bombFlashTimer = 0;
   let spawnTimer = 0, frame = 0, kills = 0, stage = 1, stageKills = 0, bossWarned = false;
@@ -874,7 +1370,7 @@
 
   function resetGame() {
     const d = DIFFICULTIES[difficulty];
-    player = { x: canvas.width / 2, y: canvas.height - 100, w: 40, h: 40, speed: 260, cooldown: 0, rapid: 0, weapon: 'vulcan', level: 1, invuln: 0 };
+    player = { x: BASE_W / 2, y: BASE_H - 100, w: 40, h: 40, speed: 260, cooldown: 0, rapid: 0, weapon: 'vulcan', level: 1, invuln: 0 };
     bullets = [];
     enemies = [];
     enemyBullets = [];
@@ -910,118 +1406,9 @@
     showStageBanner('STAGE 1');
   }
 
-  function drawPlane(x, y, w, h, color, darkColor, flame) {
-    ctx.save();
-    ctx.translate(x, y);
-
-    if (flame) {
-      const grd = ctx.createLinearGradient(0, h / 3, 0, h / 3 + h * 0.6);
-      grd.addColorStop(0, 'rgba(255,200,60,0.9)');
-      grd.addColorStop(1, 'rgba(255,80,0,0)');
-      ctx.fillStyle = grd;
-      ctx.beginPath();
-      ctx.moveTo(-w / 8, h / 3);
-      ctx.lineTo(w / 8, h / 3);
-      ctx.lineTo(0, h / 3 + h * 0.6);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    ctx.fillStyle = darkColor;
-    ctx.beginPath();
-    ctx.moveTo(-w / 2, h / 3);
-    ctx.lineTo(-w / 6, 0);
-    ctx.lineTo(-w / 6, h / 4);
-    ctx.closePath();
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(w / 2, h / 3);
-    ctx.lineTo(w / 6, 0);
-    ctx.lineTo(w / 6, h / 4);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.moveTo(0, -h / 2);
-    ctx.lineTo(w / 4, h / 3);
-    ctx.lineTo(w / 4.5, h / 2.1);
-    ctx.lineTo(-w / 4.5, h / 2.1);
-    ctx.lineTo(-w / 4, h / 3);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = darkColor;
-    ctx.beginPath();
-    ctx.moveTo(0, h / 3.2);
-    ctx.lineTo(w / 10, h / 1.9);
-    ctx.lineTo(-w / 10, h / 1.9);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = 'rgba(200,235,255,0.85)';
-    ctx.beginPath();
-    ctx.ellipse(0, -h / 8, w / 9, h / 6, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.restore();
-  }
-
-  function drawBossShip(b) {
-    ctx.save();
-    ctx.translate(b.x, b.y);
-    const w = b.w, h = b.h;
-    const t = frame * 0.15;
-    const design = b.design || BOSSES[0];
-    ctx.fillStyle = design.wing;
-    ctx.beginPath();
-    ctx.moveTo(-w / 2, 0);
-    ctx.lineTo(-w / 2.6, -h / 3);
-    ctx.lineTo(-w / 6, h / 4);
-    ctx.closePath();
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(w / 2, 0);
-    ctx.lineTo(w / 2.6, -h / 3);
-    ctx.lineTo(w / 6, h / 4);
-    ctx.closePath();
-    ctx.fill();
-
-    const grd = ctx.createLinearGradient(0, -h / 2, 0, h / 2);
-    grd.addColorStop(0, design.hullTop);
-    grd.addColorStop(1, design.hullBottom);
-    ctx.fillStyle = grd;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, w / 2.4, h / 2.1, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    const telegraphing = b.telegraph > 0;
-    ctx.fillStyle = telegraphing ? '#ffffff' : design.core;
-    ctx.globalAlpha = telegraphing ? 0.6 + Math.sin(frame * 0.6) * 0.4 : 0.85;
-    ctx.shadowColor = design.core;
-    ctx.shadowBlur = quality === 0 ? (telegraphing ? 22 : 8) : (telegraphing ? 10 : 0);
-    ctx.beginPath();
-    ctx.ellipse(0, -h * 0.08, w / 7, h / 6, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-    ctx.shadowBlur = 0;
-
-    for (let i = -1; i <= 1; i += 2) {
-      ctx.save();
-      ctx.translate(i * w * 0.32, h * 0.28);
-      ctx.rotate(Math.sin(t + i) * 0.15);
-      ctx.fillStyle = '#ff5252';
-      ctx.beginPath();
-      ctx.arc(0, 0, w * 0.08, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-    ctx.restore();
-  }
-
   function spawnEnemy() {
     const d = DIFFICULTIES[difficulty];
-    const x = 30 + Math.random() * (canvas.width - 60);
+    const x = 30 + Math.random() * (BASE_W - 60);
     const patternRoll = Math.random();
     const choices = Object.keys(ENEMY_TYPES).filter(k => ENEMY_TYPES[k].minStage <= stage);
     let typeKey = 'grunt';
@@ -1045,7 +1432,7 @@
     const design = BOSSES[(stage - 1) % BOSSES.length];
     const baseHp = 70 + stage * 35;
     boss = {
-      x: canvas.width / 2, y: -80, w: 90, h: 80,
+      x: BASE_W / 2, y: -80, w: 90, h: 80,
       hp: Math.round(baseHp * d.bossHpMul * design.hpMul), maxHp: Math.round(baseHp * d.bossHpMul * design.hpMul),
       entering: true, phaseTimer: 0, attackTimer: 90, patternIndex: 0,
       vx: 1, design, telegraph: 0
@@ -1070,8 +1457,13 @@
     return Math.abs(a.x - b.x) < (a.w + b.w) / 2 && Math.abs(a.y - b.y) < (a.h + b.h) / 2;
   }
 
+  const SPARK_RGB = {};
+  function sparkColor(hex) {
+    return SPARK_RGB[hex] || (SPARK_RGB[hex] = new THREE.Color(hex));
+  }
   function spawnExplosion(x, y, color, count) {
     const n = Math.max(3, Math.round((count || 14) * (quality === 0 ? 1 : quality === 1 ? 0.6 : 0.35)));
+    const rgb = sparkColor(color);
     for (let i = 0; i < n; i++) {
       particles.push({
         x, y,
@@ -1079,9 +1471,11 @@
         vy: (Math.random() - 0.5) * 200,
         life: 0.5,
         maxLife: 0.5,
-        color
+        color,
+        rgb
       });
     }
+    if (particles.length > PARTICLE_CAP) particles.splice(0, particles.length - PARTICLE_CAP);
   }
 
   function addScore(base) {
@@ -1168,8 +1562,8 @@
       if (dist <= maxStep) { player.x = mouseTarget.x; player.y = mouseTarget.y; }
       else { player.x += (dx / dist) * maxStep; player.y += (dy / dist) * maxStep; }
     }
-    player.x = Math.max(player.w / 2, Math.min(canvas.width - player.w / 2, player.x));
-    player.y = Math.max(player.h / 2, Math.min(canvas.height - player.h / 2, player.y));
+    player.x = Math.max(player.w / 2, Math.min(BASE_W - player.w / 2, player.x));
+    player.y = Math.max(player.h / 2, Math.min(BASE_H - player.h / 2, player.y));
 
     if (player.invuln > 0) player.invuln -= dt;
     if (player.cooldown > 0) player.cooldown -= dt;
@@ -1186,13 +1580,17 @@
     }
 
     bullets.forEach(b => { b.y -= b.speed * dt; if (b.vx) b.x += b.vx * dt; });
-    bullets = bullets.filter(b => b.y > -20 && b.x > -20 && b.x < canvas.width + 20);
+    bullets = bullets.filter(b => b.y > -20 && b.x > -20 && b.x < BASE_W + 20);
 
-    enemyBullets.forEach(b => { b.y += b.speed * dt; if (b.vx) b.x += b.vx * dt; });
-    enemyBullets = enemyBullets.filter(b => b.y < canvas.height + 20);
+    enemyBullets.forEach(b => {
+      // Boss patterns carry a velocity vector (dx, dy); aimed shots carry a speed and a sideways drift.
+      if (b.radial) { b.x += b.dx * dt; b.y += b.dy * dt; }
+      else { b.y += b.speed * dt; if (b.vx) b.x += b.vx * dt; }
+    });
+    enemyBullets = enemyBullets.filter(b => b.y < BASE_H + 20 && b.y > -40 && b.x > -40 && b.x < BASE_W + 40);
 
     powerUps.forEach(p => p.y += p.speed * dt);
-    powerUps = powerUps.filter(p => p.y < canvas.height + 20);
+    powerUps = powerUps.filter(p => p.y < BASE_H + 20);
 
     if (!boss) {
       spawnTimer -= dt * 60;
@@ -1211,7 +1609,7 @@
       en.y += en.speed * dt * 60;
       if (en.weave) {
         en.x = en.baseX + Math.sin((frame * 0.05) + en.weaveSeed) * 60;
-        en.x = Math.max(en.w / 2, Math.min(canvas.width - en.w / 2, en.x));
+        en.x = Math.max(en.w / 2, Math.min(BASE_W - en.w / 2, en.x));
       }
       en.shootTimer -= dt * 60;
       if (en.canShoot && en.shootTimer <= 0) {
@@ -1225,7 +1623,7 @@
         en.shootTimer = Math.floor(Math.random() * 90) + 60;
       }
     });
-    enemies = enemies.filter(en => en.y <= canvas.height + 30);
+    enemies = enemies.filter(en => en.y <= BASE_H + 30);
 
     if (boss) updateBoss(dt);
 
@@ -1293,8 +1691,13 @@
       }
     }
 
-    particles.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; });
-    particles = particles.filter(p => p.life > 0);
+    let kept = 0;
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+      if (p.life > 0) particles[kept++] = p;
+    }
+    particles.length = kept;
 
     if (boss) {
       bossBarFill.style.width = Math.max(0, boss.hp / boss.maxHp * 100) + '%';
@@ -1384,7 +1787,7 @@
     ],
     // SPECTER: teleport dash + tight spiral + double aimed shots
     [
-      b => { b.x = 60 + Math.random() * (canvas.width - 120); fireRadial(b, 10, 170); },
+      b => { b.x = 60 + Math.random() * (BASE_W - 120); fireRadial(b, 10, 170); },
       b => fireSpiralBurst(b, 190),
       b => { fireAimedSpread(b, 2, 300, 0.08); fireAimedSpread(b, 2, 300, 0.3); }
     ],
@@ -1396,7 +1799,7 @@
     ],
     // WRAITH: teleport barrage + expanding double ring + aimed cross-spread
     [
-      b => { b.x = 60 + Math.random() * (canvas.width - 120); fireCross(b, 160); },
+      b => { b.x = 60 + Math.random() * (BASE_W - 120); fireCross(b, 160); },
       b => fireDoubleRing(b, 130, 220),
       b => { fireAimedSpread(b, 3, 260, 0.2); fireAimedSpread(b, 3, 260, -0.2); }
     ],
@@ -1416,7 +1819,7 @@
       return;
     }
     b.x += b.vx * 55 * dt;
-    if (b.x < b.w / 2 + 10 || b.x > canvas.width - b.w / 2 - 10) b.vx *= -1;
+    if (b.x < b.w / 2 + 10 || b.x > BASE_W - b.w / 2 - 10) b.vx *= -1;
 
     if (b.telegraph > 0) {
       b.telegraph -= dt * 60;
@@ -1433,9 +1836,6 @@
       if (b.attackTimer <= 0) { b.telegraph = 22; sfx.bossTelegraph(); }
     }
 
-    enemyBullets.forEach(eb => {
-      if (eb.radial) { eb.x += eb.dx * dt; eb.y += eb.dy * dt; }
-    });
   }
 
   function killBoss() {
@@ -1504,139 +1904,7 @@
   }
   pauseBtn.addEventListener('click', () => { sfx.uiClick(); togglePause(); });
 
-  function drawClouds(speed, fillColor, rx, ry) {
-    ctx.fillStyle = fillColor;
-    for (let i = 0; i < 6; i++) {
-      const cy = (frame * speed + i * 130) % (canvas.height + 60) - 30;
-      const cx = (80 + i * 160 + (speed * 37)) % canvas.width;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-      ctx.ellipse(cx + rx * 0.7, cy + ry * 0.2, rx * 0.7, ry * 0.8, 0, 0, Math.PI * 2);
-      ctx.ellipse(cx - rx * 0.7, cy + ry * 0.2, rx * 0.7, ry * 0.8, 0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  function draw() {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.save();
-    if (shakeTime > 0) {
-      const sx = (Math.random() - 0.5) * shakeMag;
-      const sy = (Math.random() - 0.5) * shakeMag;
-      ctx.translate(sx, sy);
-    }
-
-    const theme = THEMES[(stage - 1) % THEMES.length];
-    const skyGrd = ctx.createLinearGradient(0, 0, 0, canvas.height);
-    skyGrd.addColorStop(0, theme.sky[0]);
-    skyGrd.addColorStop(0.45, theme.sky[1]);
-    skyGrd.addColorStop(1, theme.sky[2]);
-    ctx.fillStyle = skyGrd;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    const sunGrd = ctx.createRadialGradient(canvas.width * 0.8, 70, 5, canvas.width * 0.8, 70, 160);
-    sunGrd.addColorStop(0, `rgba(${theme.sun},0.55)`);
-    sunGrd.addColorStop(1, `rgba(${theme.sun},0)`);
-    ctx.fillStyle = sunGrd;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    drawClouds(0.5, `rgba(${theme.cloud},0.35)`, 26, 10);
-    drawClouds(1.2, `rgba(${theme.cloud},0.6)`, 36, 14);
-
-    if (player.invuln > 0 && Math.floor(frame / 4) % 2 === 0) {
-      // blink while invulnerable
-    } else {
-      if (player.weapon === 'laser') {
-        ctx.save();
-        ctx.globalAlpha = 0.3;
-        ctx.fillStyle = '#40c4ff';
-        ctx.beginPath();
-        ctx.arc(player.x, player.y, player.w * 0.8, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
-      drawPlane(player.x, player.y, player.w, player.h, '#2196f3', '#1256a3', true);
-    }
-
-    if (mouseActive && running && !paused) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(255,255,255,0.5)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(mouseTarget.x, mouseTarget.y, 10, 0, Math.PI * 2);
-      ctx.moveTo(mouseTarget.x - 15, mouseTarget.y);
-      ctx.lineTo(mouseTarget.x - 5, mouseTarget.y);
-      ctx.moveTo(mouseTarget.x + 5, mouseTarget.y);
-      ctx.lineTo(mouseTarget.x + 15, mouseTarget.y);
-      ctx.moveTo(mouseTarget.x, mouseTarget.y - 15);
-      ctx.lineTo(mouseTarget.x, mouseTarget.y - 5);
-      ctx.moveTo(mouseTarget.x, mouseTarget.y + 5);
-      ctx.lineTo(mouseTarget.x, mouseTarget.y + 15);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    const glow = quality === 0;
-    ctx.save();
-    bullets.forEach(b => {
-      if (b.laser) {
-        if (glow) { ctx.shadowColor = '#40c4ff'; ctx.shadowBlur = 10; }
-        ctx.fillStyle = '#b3e5fc';
-      } else {
-        if (glow) { ctx.shadowColor = '#ffee58'; ctx.shadowBlur = 8; }
-        ctx.fillStyle = '#ffee58';
-      }
-      ctx.fillRect(b.x - b.w / 2, b.y - b.h / 2, b.w, b.h);
-    });
-    ctx.restore();
-
-    ctx.save();
-    if (glow) { ctx.shadowColor = '#ff5252'; ctx.shadowBlur = 8; }
-    ctx.fillStyle = '#ff5252';
-    enemyBullets.forEach(b => {
-      ctx.beginPath();
-      ctx.arc(b.x, b.y, b.w / 1.6, 0, Math.PI * 2);
-      ctx.fill();
-    });
-    ctx.restore();
-
-    enemies.forEach(en => {
-      drawPlane(en.x, en.y, en.w, en.h, en.color, en.dark, false);
-      if (en.type === 'tank') {
-        const type = ENEMY_TYPES.tank;
-        const pct = Math.max(0, en.hp / type.hp);
-        ctx.fillStyle = 'rgba(0,0,0,0.4)';
-        ctx.fillRect(en.x - en.w / 2, en.y - en.h / 2 - 8, en.w, 4);
-        ctx.fillStyle = '#ff5252';
-        ctx.fillRect(en.x - en.w / 2, en.y - en.h / 2 - 8, en.w * pct, 4);
-      }
-    });
-
-    if (boss) drawBossShip(boss);
-
-    powerUps.forEach(p => {
-      ctx.save();
-      ctx.translate(p.x, p.y);
-      ctx.rotate(frame * 0.1);
-      const color = p.type === 'life' ? '#ff5252' : p.type === 'bomb' ? '#ffc107' : '#7CFC00';
-      if (glow) { ctx.shadowColor = color; ctx.shadowBlur = 10; }
-      ctx.fillStyle = color;
-      ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
-      ctx.restore();
-    });
-
-    particles.forEach(p => {
-      const t = Math.max(p.life / p.maxLife, 0);
-      ctx.globalAlpha = t;
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 3 * t + 1, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = 1;
-    });
-    ctx.restore();
-  }
-
+  // ---------- Frame loop ----------
   function loop(now) {
     if (!lastTime) lastTime = now;
     let dt = (now - lastTime) / 1000;
@@ -1644,11 +1912,13 @@
     dt = Math.min(dt, 0.05);
 
     trackPerf(dt);
-    if (running && !paused) {
-      update(dt);
-      if (shakeTime > 0) shakeTime -= dt;
-      draw();
+    if (!paused) {
+      bgTime += dt; // clouds keep drifting on the title screen, freeze on pause
+      if (shakeTime > 0) shakeTime -= dt; // shake also decays after game over
     }
+    if (running && !paused) update(dt);
+    syncScene();
+    renderFrame();
     requestAnimationFrame(loop);
   }
 
@@ -1662,7 +1932,14 @@
     overlay.hidden = true;
   });
 
-  requestAnimationFrame(loop);
+  startBtn.textContent = 'Start Game';
+  if (renderer) {
+    startBtn.disabled = false;
+    requestAnimationFrame(loop);
+  } else {
+    // The renderer needs WebGL 2; say so instead of showing a start button that cannot work.
+    overlaySub.textContent = 'This game needs WebGL 2, which is not available in this browser.';
+  }
 })();
 </script>
 </body>
