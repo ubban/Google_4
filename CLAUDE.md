@@ -59,7 +59,7 @@ Changing a key name or value format breaks existing players' saved data. Treat t
 
 - Reduced-motion mode disables or softens screen shake, hit flashes, and the low-health vignette pulse. Any new motion effect should respect `reducedMotion`.
 - Status messages go through `announce()` into the `#srLive` live region. Use it for significant state changes (stage start, game over, pause) rather than adding new live regions.
-- Keep the `aria-label`/`title` attributes on icon-only buttons (`#muteBtn`, `#motionBtn`, `#pauseBtn`).
+- Icon-only buttons (`#muteBtn`, `#motionBtn`, `#pauseBtn`) currently rely on `title` for their labels. If you add `aria-label` to them, keep it in step with the `title` text.
 
 ## Making changes
 
