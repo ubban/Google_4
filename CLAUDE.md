@@ -9,7 +9,7 @@ Raiden-style vertical shoot-em-up written as a single HTML5 canvas page.
 
 | File | Purpose |
 | --- | --- |
-| `index.html` | The entire game: markup, CSS (`<style>`, ~lines 10–361), and JavaScript (`<script>`, ~lines 422–end). |
+| `index.html` | The entire game: markup, CSS (`<style>`, ~lines 10–359), and JavaScript (`<script>`, ~lines 422–end). |
 | `README.md` | Placeholder README (title only). |
 | `CLAUDE.md` | This file. |
 
