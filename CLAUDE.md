@@ -77,7 +77,7 @@ The script is organized into sections, in roughly this order:
   button uses a bomb; P or Escape pauses. Touch uses a left-side joystick and right-side
   fire/bomb buttons.
 - **Accessibility:** respects `prefers-reduced-motion` (overridable in-game); announces
-  key state changes through the `#srLive` live region.
+  status messages through the `#srLive` live region (`announce()`).
 
 ## Guidelines for changes
 
